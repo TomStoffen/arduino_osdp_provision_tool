@@ -20,6 +20,17 @@ constexpr uint16_t ONLINE_WAIT_MS = 600;
 constexpr uint16_t QUICK_ONLINE_WAIT_MS = 260;
 constexpr unsigned long COMSET_TIMEOUT_MS = 3000UL;
 constexpr uint16_t SCRIPT_ONLINE_WAIT_MS = 2500;
+constexpr uint8_t BUTTON1_PIN = 8;
+constexpr uint8_t BUTTON2_PIN = 7;
+constexpr uint8_t LED1_PIN = 14;
+constexpr uint8_t LED2_PIN = 15;
+constexpr uint8_t LED3_PIN = 16;
+constexpr uint8_t LED4_PIN = 17;
+constexpr unsigned long BUTTON_HOLD_MS = 800UL;
+constexpr unsigned long BUTTON_DEBOUNCE_MS = 30UL;
+constexpr unsigned long ACTION_RESET_MS = 5000UL;
+constexpr unsigned long INITIAL_RECHECK_MS = 1200UL;
+constexpr unsigned long LED_BLINK_MS = 250UL;
 
 struct PendingComset {
   bool active;
@@ -46,16 +57,24 @@ void applyBusSettings(uint32_t newBaud);
 void clearPendingComset();
 bool ensureControlPanel(uint8_t address, uint32_t baud, bool verbose);
 bool waitForOnline(uint16_t timeoutMs);
-bool waitForPdId(uint16_t timeoutMs);
 void stopControlPanel();
 bool runProvisioningScript(uint8_t desiredAddress);
 bool verifyAddressOnBaud(uint8_t address, uint32_t baud);
 bool hasReaderLedCapability();
-void flashReaderGreenLed(uint8_t reader, uint16_t durationMs);
 void serviceControlPanelFor(uint16_t durationMs);
 bool setReaderLed(uint8_t reader, uint8_t ledNumber, uint8_t color);
 uint8_t parseLedColorToken(const char *token, bool *ok);
-bool scanForReaderOnBus(uint8_t *foundAddress);
+bool checkReaderAtAddress(uint8_t address, uint16_t timeoutMs, bool verbose);
+void setLocalLed(uint8_t pin, bool on);
+void setAllLocalLeds(bool led1, bool led2, bool led3, bool led4);
+void flashLocalLed(uint8_t pin, uint8_t cycles, uint16_t onMs, uint16_t offMs);
+void setPdGreenLeds012();
+void runVerifyAction(uint8_t address, uint8_t localSuccessLedPin);
+void runProvisionAction(uint8_t address, uint8_t localSuccessLedPin);
+void runResetLastVerifiedToDefaultAction();
+void updateInitialMonitorState();
+void processButtons();
+void finishActionAndStartCooldown();
 
 osdp_t *g_cpCtx = nullptr;
 bool g_loggerConfigured = false;
@@ -67,6 +86,33 @@ PendingReinit g_reinitRequest{false, DEFAULT_PD_ADDRESS, DEFAULT_PD_BAUD};
 unsigned long g_comsetQueuedAtMs = 0;
 
 bool g_pdOnline = false;
+unsigned long g_nextInitialCheckMs = 0;
+unsigned long g_actionResetAtMs = 0;
+bool g_lastInitReportValid = false;
+bool g_lastInitAddress0Ok = false;
+
+struct ButtonTracker {
+  uint8_t pin;
+  uint8_t targetAddress;
+  uint8_t localLedPin;
+  bool wasPressed;
+  bool holdHandled;
+  unsigned long pressedAtMs;
+};
+
+enum class RunMode : uint8_t {
+  Initial,
+  Cooldown,
+};
+
+RunMode g_runMode = RunMode::Initial;
+ButtonTracker g_button1{BUTTON1_PIN, 1, LED2_PIN, false, false, 0};
+ButtonTracker g_button2{BUTTON2_PIN, 2, LED3_PIN, false, false, 0};
+bool g_buttonActionInProgress = false;
+bool g_waitForAllButtonsRelease = false;
+bool g_reportedBothPressed = false;
+bool g_lastVerifiedValid = false;
+uint8_t g_lastVerifiedAddress = DEFAULT_PD_ADDRESS;
 
 uint8_t g_currentAddress = DEFAULT_PD_ADDRESS;
 uint32_t g_currentBaud = DEFAULT_PD_BAUD;
@@ -376,25 +422,6 @@ bool waitForOnline(uint16_t timeoutMs) {
     delay(5);
   }
   return false;
-}
-
-bool waitForPdId(uint16_t timeoutMs) {
-  if (g_cpCtx == nullptr) {
-    return false;
-  }
-
-  osdp_pd_id idData;
-  memset(&idData, 0, sizeof(idData));
-
-  unsigned long start = millis();
-  while ((millis() - start) < timeoutMs) {
-    osdp_cp_refresh(g_cpCtx);
-    if (osdp_cp_get_pd_id(g_cpCtx, PD_INDEX, &idData) == 0) {
-      return true;
-    }
-    delay(5);
-  }
-  return osdp_cp_get_pd_id(g_cpCtx, PD_INDEX, &idData) == 0;
 }
 
 void handlePendingReinit() {
@@ -721,6 +748,17 @@ void initializeSerialConsole() {
   delay(50);
 }
 
+void initializeGpio() {
+  pinMode(BUTTON1_PIN, INPUT_PULLUP);
+  pinMode(BUTTON2_PIN, INPUT_PULLUP);
+
+  pinMode(LED1_PIN, OUTPUT);
+  pinMode(LED2_PIN, OUTPUT);
+  pinMode(LED3_PIN, OUTPUT);
+  pinMode(LED4_PIN, OUTPUT);
+  setAllLocalLeds(false, false, false, false);
+}
+
 uint8_t readResetReason() {
   uint8_t reason = RSTCTRL.RSTFR;
   RSTCTRL.RSTFR = reason;
@@ -755,38 +793,26 @@ void handlePendingComsetTimeout() {
 
 bool restartControlPanelBlocking(uint8_t address, uint32_t baud, const __FlashStringHelper *reason,
                                 uint16_t timeoutMs = ONLINE_WAIT_MS) {
-  if (reason != nullptr) {
-    Serial.print(F("[Prov] Restarting control panel ("));
-    Serial.print(reason);
-    Serial.println(F(")..."));
-  } else {
-    Serial.println(F("[Prov] Restarting control panel."));
-  }
+  (void)reason;
 
   g_reinitRequest.active = false;
 
   if (!ensureControlPanel(address, baud, true)) {
-    Serial.println(F("[Prov] Failed to configure control panel."));
+    Serial.println(F("[Prov] CP setup failed."));
     return false;
   }
 
   if (!waitForOnline(timeoutMs)) {
-    Serial.println(F("[Prov] Reader did not come online after restart."));
+    Serial.println(F("[Prov] Reader offline."));
     stopControlPanel();
     return false;
   }
-
-  Serial.println(F("[Prov] Reader reported online."));
   return true;
 }
 
 void printProvisioningStatus(const __FlashStringHelper *context) {
-  Serial.println();
-  Serial.print(F("[Prov] Status snapshot ("));
-  Serial.print(context);
-  Serial.println(F(")"));
+  (void)context;
   printStatus();
-  printPdId();
 }
 
 bool waitForComsetResult(uint32_t timeoutMs) {
@@ -821,45 +847,32 @@ bool runProvisioningScript(uint8_t desiredAddress) {
   }
 
   if (g_cpCtx == nullptr) {
-    Serial.println(F("[Prov] Control panel offline; attempting to start it."));
     if (!restartControlPanelBlocking(g_currentAddress, g_currentBaud, F("pre-provision"),
                                      QUICK_ONLINE_WAIT_MS)) {
       return false;
     }
   } else if (!isReaderOnline() && !waitForOnline(QUICK_ONLINE_WAIT_MS)) {
-    Serial.println(F("[Prov] Reader offline. Cannot start provisioning."));
+    Serial.println(F("[Prov] Reader offline."));
     stopControlPanel();
     return false;
   }
 
-  Serial.println();
-  Serial.println(F("[Prov] Provision start."));
-  Serial.print(F("[Prov] Step1: COMSET addr "));
-  Serial.print(desiredAddress);
-  Serial.print(F(" @ "));
-  Serial.print(DEFAULT_PD_BAUD);
-  Serial.println(F(" baud."));
   if (!queueComset(desiredAddress, DEFAULT_PD_BAUD)) {
-    Serial.println(F("[Prov] Unable to queue COMSET command."));
+    Serial.println(F("[Prov] COMSET queue failed."));
     return false;
   }
   if (!waitForComsetResult(COMSET_TIMEOUT_MS + 1000UL)) {
-    Serial.println(F("[Prov] COMSET failed; aborting provisioning."));
+    Serial.println(F("[Prov] COMSET failed."));
     return false;
   }
 
   g_reinitRequest.active = false;
   if (!restartControlPanelBlocking(desiredAddress, DEFAULT_PD_BAUD, F("post-COMSET"),
                                    SCRIPT_ONLINE_WAIT_MS)) {
-    Serial.println(F("[Prov] Reader did not return online at new address."));
+    Serial.println(F("[Prov] Reconnect failed."));
     return false;
   }
-  Serial.println(F("[Prov] Reader confirmed at requested address."));
 
-  Serial.println(F("[Prov] Checks"));
-  printProvisioningStatus(F("final"));
-  Serial.println(F("[Prov] Result: 9600 baud; address set."));
-  Serial.println(F("[Prov] Provisioning workflow complete."));
   return true;
 }
 
@@ -871,28 +884,6 @@ bool hasReaderLedCapability() {
     }
   }
   return true;  // default to true when capability list is unavailable
-}
-
-void flashReaderGreenLed(uint8_t reader, uint16_t durationMs) {
-  if (g_cpCtx == nullptr) {
-    return;
-  }
-
-  osdp_cmd cmd = {};
-  cmd.id = OSDP_CMD_LED;
-  cmd.led.reader = reader;
-  cmd.led.led_number = 0;
-  cmd.led.temporary.control_code = 2;
-  cmd.led.temporary.on_count = 5;   // 500ms on
-  cmd.led.temporary.off_count = 5;  // 500ms off
-  cmd.led.temporary.on_color = OSDP_LED_COLOR_GREEN;
-  cmd.led.temporary.off_color = OSDP_LED_COLOR_NONE;
-  cmd.led.temporary.timer_count = static_cast<uint16_t>(durationMs / 100);
-  cmd.led.permanent.control_code = 0;
-
-  if (osdp_cp_submit_command(g_cpCtx, PD_INDEX, &cmd) == 0) {
-    Serial.println(F("[Verify] Green LED flash requested."));
-  }
 }
 
 void serviceControlPanelFor(uint16_t durationMs) {
@@ -1000,6 +991,240 @@ bool setReaderLed(uint8_t reader, uint8_t ledNumber, uint8_t color) {
   return rc == 0;
 }
 
+void setLocalLed(uint8_t pin, bool on) {
+  digitalWrite(pin, on ? HIGH : LOW);
+}
+
+void setAllLocalLeds(bool led1, bool led2, bool led3, bool led4) {
+  setLocalLed(LED1_PIN, led1);
+  setLocalLed(LED2_PIN, led2);
+  setLocalLed(LED3_PIN, led3);
+  setLocalLed(LED4_PIN, led4);
+}
+
+void flashLocalLed(uint8_t pin, uint8_t cycles, uint16_t onMs, uint16_t offMs) {
+  for (uint8_t i = 0; i < cycles; ++i) {
+    setLocalLed(pin, true);
+    delay(onMs);
+    setLocalLed(pin, false);
+    delay(offMs);
+  }
+}
+
+bool checkReaderAtAddress(uint8_t address, uint16_t timeoutMs, bool verbose) {
+  if (!ensureControlPanel(address, DEFAULT_PD_BAUD, verbose)) {
+    return false;
+  }
+
+  if (!waitForOnline(timeoutMs)) {
+    stopControlPanel();
+    return false;
+  }
+
+  return true;
+}
+
+void setPdGreenLeds012() {
+  for (uint8_t ledNo = 0; ledNo < 3; ++ledNo) {
+    (void)setReaderLed(0, ledNo, OSDP_LED_COLOR_GREEN);
+  }
+}
+
+void finishActionAndStartCooldown() {
+  g_runMode = RunMode::Cooldown;
+  g_actionResetAtMs = millis() + ACTION_RESET_MS;
+  g_nextInitialCheckMs = g_actionResetAtMs;
+  Serial.println(F("[Mode] Cooldown 5s."));
+}
+
+void runVerifyAction(uint8_t address, uint8_t localSuccessLedPin) {
+  g_buttonActionInProgress = true;
+  Serial.print(F("[Action] Verify "));
+  Serial.println(address);
+  flashLocalLed(localSuccessLedPin, 4, 120, 120);
+
+  bool ok = verifyAddressOnBaud(address, DEFAULT_PD_BAUD);
+  if (ok) {
+    setAllLocalLeds(false, false, false, false);
+    setLocalLed(localSuccessLedPin, true);
+    setPdGreenLeds012();
+  } else {
+    setAllLocalLeds(false, false, false, true);
+  }
+
+  Serial.println(ok ? F("[Action] Verify OK.") : F("[Action] Verify FAIL."));
+
+  finishActionAndStartCooldown();
+  g_buttonActionInProgress = false;
+  g_waitForAllButtonsRelease = true;
+}
+
+void runProvisionAction(uint8_t address, uint8_t localSuccessLedPin) {
+  g_buttonActionInProgress = true;
+  Serial.print(F("[Action] Provision "));
+  Serial.println(address);
+  flashLocalLed(localSuccessLedPin, 6, 80, 80);
+
+  bool ok = runProvisioningScript(address);
+  if (ok) {
+    bool verifyOk = verifyAddressOnBaud(address, DEFAULT_PD_BAUD);
+    if (verifyOk) {
+      setAllLocalLeds(false, false, false, false);
+      setLocalLed(localSuccessLedPin, true);
+      setPdGreenLeds012();
+    } else {
+      setAllLocalLeds(false, false, false, true);
+    }
+  } else {
+    setAllLocalLeds(false, false, false, true);
+  }
+
+  Serial.println(F("[Action] Provision done."));
+
+  finishActionAndStartCooldown();
+  g_buttonActionInProgress = false;
+  g_waitForAllButtonsRelease = true;
+}
+
+void runResetLastVerifiedToDefaultAction() {
+  g_buttonActionInProgress = true;
+  Serial.println(F("[Action] Reset->0"));
+
+  bool ok = false;
+  if (!g_lastVerifiedValid || g_lastVerifiedAddress == DEFAULT_PD_ADDRESS) {
+    Serial.println(F("[Action] No source."));
+  } else if (!restartControlPanelBlocking(g_lastVerifiedAddress, DEFAULT_PD_BAUD, nullptr,
+                                          QUICK_ONLINE_WAIT_MS)) {
+    Serial.println(F("[Action] Source offline."));
+  } else if (!queueComset(DEFAULT_PD_ADDRESS, DEFAULT_PD_BAUD)) {
+    Serial.println(F("[Action] COMSET queue fail."));
+  } else if (!waitForComsetResult(COMSET_TIMEOUT_MS + 1000UL)) {
+    Serial.println(F("[Action] COMSET fail."));
+  } else {
+    g_reinitRequest.active = false;
+    ok = restartControlPanelBlocking(DEFAULT_PD_ADDRESS, DEFAULT_PD_BAUD, nullptr,
+                                     QUICK_ONLINE_WAIT_MS);
+  }
+
+  if (ok) {
+    Serial.println(F("[Action] Reset->0 OK."));
+    g_lastVerifiedValid = false;
+    g_lastVerifiedAddress = DEFAULT_PD_ADDRESS;
+    setAllLocalLeds(true, false, false, false);
+  } else {
+    Serial.println(F("[Action] Reset->0 FAIL."));
+    setAllLocalLeds(false, false, false, true);
+  }
+
+  finishActionAndStartCooldown();
+  g_buttonActionInProgress = false;
+  g_waitForAllButtonsRelease = true;
+}
+
+void processSingleButton(ButtonTracker &button) {
+  if (g_buttonActionInProgress) {
+    return;
+  }
+
+  bool pressed = (digitalRead(button.pin) == LOW);
+  unsigned long now = millis();
+
+  if (pressed && !button.wasPressed) {
+    button.wasPressed = true;
+    button.holdHandled = false;
+    button.pressedAtMs = now;
+    return;
+  }
+
+  if (pressed && button.wasPressed && !button.holdHandled) {
+    if ((now - button.pressedAtMs) >= BUTTON_HOLD_MS) {
+      button.holdHandled = true;
+      runProvisionAction(button.targetAddress, button.localLedPin);
+      return;
+    }
+  }
+
+  if (!pressed && button.wasPressed) {
+    unsigned long heldMs = now - button.pressedAtMs;
+    button.wasPressed = false;
+
+    if (heldMs < BUTTON_DEBOUNCE_MS) {
+      return;
+    }
+    if (!button.holdHandled) {
+      runVerifyAction(button.targetAddress, button.localLedPin);
+    }
+    button.holdHandled = false;
+  }
+}
+
+void processButtons() {
+  if (g_runMode != RunMode::Initial) {
+    return;
+  }
+
+  bool b1Pressed = (digitalRead(BUTTON1_PIN) == LOW);
+  bool b2Pressed = (digitalRead(BUTTON2_PIN) == LOW);
+
+  if (g_waitForAllButtonsRelease) {
+    if (!b1Pressed && !b2Pressed) {
+      g_waitForAllButtonsRelease = false;
+    }
+    return;
+  }
+
+  if (b1Pressed && b2Pressed) {
+    if (!g_reportedBothPressed) {
+      Serial.println(F("[Btn] Both -> reset0"));
+      g_reportedBothPressed = true;
+      runResetLastVerifiedToDefaultAction();
+    }
+    g_button1.wasPressed = false;
+    g_button1.holdHandled = false;
+    g_button2.wasPressed = false;
+    g_button2.holdHandled = false;
+    return;
+  }
+
+  g_reportedBothPressed = false;
+
+  processSingleButton(g_button1);
+  processSingleButton(g_button2);
+}
+
+void updateInitialMonitorState() {
+  if (g_runMode == RunMode::Cooldown) {
+    if (millis() < g_actionResetAtMs) {
+      return;
+    }
+    setAllLocalLeds(false, false, false, false);
+    g_runMode = RunMode::Initial;
+    g_nextInitialCheckMs = millis();
+    g_lastInitReportValid = false;
+    Serial.println(F("[Mode] Initial."));
+  }
+
+  unsigned long now = millis();
+  if (now < g_nextInitialCheckMs) {
+    return;
+  }
+
+  bool ok = checkReaderAtAddress(DEFAULT_PD_ADDRESS, QUICK_ONLINE_WAIT_MS, false);
+  if (!g_lastInitReportValid || ok != g_lastInitAddress0Ok) {
+    Serial.println(ok ? F("[Init] Addr0 OK.") : F("[Init] Addr0 missing."));
+    g_lastInitAddress0Ok = ok;
+    g_lastInitReportValid = true;
+  }
+  if (ok) {
+    setLocalLed(LED1_PIN, true);
+  } else {
+    static bool blinkState = false;
+    blinkState = !blinkState;
+    setLocalLed(LED1_PIN, blinkState);
+  }
+  g_nextInitialCheckMs = now + (ok ? INITIAL_RECHECK_MS : LED_BLINK_MS);
+}
+
 bool verifyAddressOnBaud(uint8_t address, uint32_t baud) {
   if (address > 126) {
     Serial.println(F("[Verify] Address must be between 0 and 126."));
@@ -1011,15 +1236,8 @@ bool verifyAddressOnBaud(uint8_t address, uint32_t baud) {
     return false;
   }
 
-  Serial.println();
-  Serial.print(F("[Verify] Checking reader at address "));
-  Serial.print(address);
-  Serial.print(F(" @ "));
-  Serial.print(DEFAULT_PD_BAUD);
-  Serial.println(F(" baud."));
-
   if (!ensureControlPanel(address, DEFAULT_PD_BAUD, true)) {
-    Serial.println(F("[Verify] Control panel setup failed."));
+    Serial.println(F("[Verify] CP setup failed."));
     return false;
   }
 
@@ -1031,37 +1249,19 @@ bool verifyAddressOnBaud(uint8_t address, uint32_t baud) {
 
   Serial.println(F("[Verify] Link OK."));
   printStatus();
+  g_lastVerifiedValid = true;
+  g_lastVerifiedAddress = address;
 
   if (hasReaderLedCapability()) {
-    flashReaderGreenLed(0, 1000);
+    setPdGreenLeds012();
   }
   return true;
-}
-
-bool scanForReaderOnBus(uint8_t *foundAddress) {
-  if (foundAddress != nullptr) {
-    *foundAddress = DEFAULT_PD_ADDRESS;
-  }
-
-  // Scan all possible PD addresses at the fixed default baud.
-  for (uint16_t address = 0; address <= 126; ++address) {
-    if (!ensureControlPanel(static_cast<uint8_t>(address), DEFAULT_PD_BAUD, false)) {
-      continue;
-    }
-    // PDID generally arrives earlier than the ONLINE bit.
-    if (waitForPdId(350)) {
-      if (foundAddress != nullptr) {
-        *foundAddress = static_cast<uint8_t>(address);
-      }
-      return true;
-    }
-  }
-  return false;
 }
 
 }  // namespace
 
 void setup() {
+  initializeGpio();
   initializeSerialConsole();
   Serial.println(F("[Boot] Serial up"));
   Serial.flush();
@@ -1069,37 +1269,17 @@ void setup() {
   Serial.println(F("[Boot] USB ready"));
   g_lastResetReason = readResetReason();
 
-  Serial.println(F("[Boot] Scanning for reader (addr 0-126 @9600)..."));
-  uint8_t foundAddress = DEFAULT_PD_ADDRESS;
-  bool found = scanForReaderOnBus(&foundAddress);
-  if (found) {
-    Serial.print(F("[Boot] Reader found at address "));
-    Serial.println(foundAddress);
-  } else {
-    Serial.println(F("[Boot] No reader detected during scan; defaulting to address 0."));
-    if (!ensureControlPanel(DEFAULT_PD_ADDRESS, DEFAULT_PD_BAUD, true)) {
-      Serial.println(F("Fatal: unable to configure control panel."));
-      return;
-    }
-  }
-
   printStartupInfo();
 
-  bool initialOnline = waitForOnline(ONLINE_WAIT_MS);
-  if (initialOnline) {
-    Serial.println(F("[OSDP] Reader is online."));
-  } else {
-    Serial.println(F("[OSDP] Reader not responding yet. Try 'verify <addr>'."));
-    stopControlPanel();
-  }
+  g_runMode = RunMode::Initial;
+  g_nextInitialCheckMs = 0;
+  Serial.println(F("[Mode] Initial. Tap=verify, hold=provision."));
   printPrompt();
 }
 
 void loop() {
-  if (g_cpCtx != nullptr) {
-    osdp_cp_refresh(g_cpCtx);
-  }
-
+  updateInitialMonitorState();
+  processButtons();
   processConsole();
   handlePendingReinit();
   handlePendingComsetTimeout();
