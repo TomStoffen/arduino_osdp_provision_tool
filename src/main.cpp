@@ -17,6 +17,7 @@ constexpr uint32_t DEFAULT_PD_BAUD = 9600;
 constexpr uint32_t SERIAL_CONSOLE_BAUD = 115200;
 constexpr size_t INPUT_BUFFER_SIZE = 64;
 constexpr uint16_t ONLINE_WAIT_MS = 600;
+constexpr uint16_t QUICK_ONLINE_WAIT_MS = 260;
 constexpr unsigned long COMSET_TIMEOUT_MS = 3000UL;
 constexpr uint16_t SCRIPT_ONLINE_WAIT_MS = 2500;
 
@@ -108,6 +109,12 @@ int serialLoggerWrite(const char *buf) {
   if (buf == nullptr) {
     return 0;
   }
+
+  // Suppress libOSDP transport chatter on the user console.
+  if (strncmp(buf, "GLOBAL:", 7) == 0 || strncmp(buf, "OSDP:", 5) == 0) {
+    return static_cast<int>(strlen(buf));
+  }
+
   Serial.print(buf);
   return static_cast<int>(strlen(buf));
 }
@@ -765,6 +772,7 @@ bool restartControlPanelBlocking(uint8_t address, uint32_t baud, const __FlashSt
 
   if (!waitForOnline(timeoutMs)) {
     Serial.println(F("[Prov] Reader did not come online after restart."));
+    stopControlPanel();
     return false;
   }
 
@@ -815,11 +823,12 @@ bool runProvisioningScript(uint8_t desiredAddress) {
   if (g_cpCtx == nullptr) {
     Serial.println(F("[Prov] Control panel offline; attempting to start it."));
     if (!restartControlPanelBlocking(g_currentAddress, g_currentBaud, F("pre-provision"),
-                                     SCRIPT_ONLINE_WAIT_MS)) {
+                                     QUICK_ONLINE_WAIT_MS)) {
       return false;
     }
-  } else if (!isReaderOnline() && !waitForOnline(SCRIPT_ONLINE_WAIT_MS)) {
+  } else if (!isReaderOnline() && !waitForOnline(QUICK_ONLINE_WAIT_MS)) {
     Serial.println(F("[Prov] Reader offline. Cannot start provisioning."));
+    stopControlPanel();
     return false;
   }
 
@@ -1014,8 +1023,9 @@ bool verifyAddressOnBaud(uint8_t address, uint32_t baud) {
     return false;
   }
 
-  if (!waitForOnline(SCRIPT_ONLINE_WAIT_MS)) {
+  if (!waitForOnline(QUICK_ONLINE_WAIT_MS)) {
     Serial.println(F("[Verify] Reader did not respond with requested settings."));
+    stopControlPanel();
     return false;
   }
 
@@ -1076,8 +1086,12 @@ void setup() {
   printStartupInfo();
 
   bool initialOnline = waitForOnline(ONLINE_WAIT_MS);
-  Serial.println(initialOnline ? F("[OSDP] Reader is online.")
-                               : F("[OSDP] Reader not responding yet. Try 'verify <addr>'."));
+  if (initialOnline) {
+    Serial.println(F("[OSDP] Reader is online."));
+  } else {
+    Serial.println(F("[OSDP] Reader not responding yet. Try 'verify <addr>'."));
+    stopControlPanel();
+  }
   printPrompt();
 }
 
